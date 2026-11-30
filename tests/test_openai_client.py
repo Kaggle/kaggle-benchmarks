@@ -470,12 +470,20 @@ def test_reasoning_extra_body_only_for_google_models():
     [
         ("google/gemini-2.5-flash", True),
         ("openai/gpt-5.4-pro", True),
+        ("openai/gpt-5.4-pro-2026-03-05", True),
         ("openai/gpt-5.6", True),
+        ("openai/gpt-5.6-mini", True),
+        ("openai/gpt-5.10", True),
+        ("openai/gpt-6", True),
         ("openai/gpt-6-astra", True),
         ("openai/gpt-6-luna", True),
         ("openai/gpt-6-sol", True),
         ("openai/gpt-6.1-sol", True),
         ("openai/gpt-6.1-terra", True),
+        ("openai/gpt-6.2-sol", True),
+        ("openai/gpt-6.2-astra", True),
+        ("openai/gpt-7", True),
+        ("openai/gpt-10.0", True),
         ("xai/grok-4.5", True),
         ("xai/grok-4.6", True),
         ("xai/grok-4.9-fast", True),
@@ -491,12 +499,37 @@ def test_reasoning_extra_body_only_for_google_models():
         ("xai/grok-3", False),
         ("xai/grok-3.9", False),
         ("xai/grok-beta", False),
+        ("openai/gpt-4-turbo", False),
+        ("openai/gpt-4.1-mini", False),
+        ("openai/gpt-4o", False),
+        ("openai/gpt-4o-mini", False),
+        ("openai/gpt-5", False),
+        ("openai/gpt-5.1", False),
+        ("openai/gpt-5.2", False),
+        ("openai/gpt-5.4", False),
+        ("openai/gpt-5.4-2026-03-05", False),
         ("openai/gpt-5.5", False),
+        ("openai/gpt-5.5-2026-04-01", False),
+        ("openai/gpt-oss-20b", False),
+        ("openai/gpt-oss-120b", False),
         ("anthropic/claude-sonnet-4-6@default", False),
     ],
 )
 def test_should_remove_seed(model, expected):
     assert MockedOpenAI(model=model)._should_remove_seed() is expected
+
+
+@pytest.mark.parametrize(
+    "model,expected_seed",
+    [
+        ("openai/gpt-6.2-sol", None),
+        ("openai/gpt-5.5", 42),
+    ],
+)
+def test_invoke_omits_seed_when_unsupported(model, expected_seed):
+    llm = MockedOpenAI(model=model)
+    llm.prompt("Hi", seed=42)
+    assert llm.kwargs.get("seed") == expected_seed
 
 
 def test_invoke_prompt():
