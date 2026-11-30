@@ -35,18 +35,24 @@ logger = logging.getLogger(__name__)
 
 _THINK_TAG_PATTERN = re.compile(r"<think>\n?(.*?)\n?</think>\n*", re.DOTALL)
 
-_GROK_VERSION_RE = re.compile(r"^xai/grok-(\d+)(?:\.(\d+))?")
-# Grok 4.5 is the first release to reject the `seed` parameter through Model Proxy.
-_MIN_SEEDLESS_GROK_VERSION = (4, 5)
+# Models that reject the `seed` parameter through Model Proxy.
+_SEEDLESS_PREFIXES = ("google/", "openai/gpt-5.4-pro")
+# (pattern, first seedless (major, minor) version) per model family.
+_SEEDLESS_VERSION_RULES = (
+    (re.compile(r"^xai/grok-(\d+)(?:\.(\d+))?"), (4, 5)),
+    (re.compile(r"^openai/gpt-(\d+)(?:\.(\d+))?"), (5, 6)),
+)
 
 
-def _is_seedless_grok(model: str) -> bool:
-    """Reports whether a Grok model is new enough to reject `seed`."""
-    match = _GROK_VERSION_RE.match(model)
+def _is_version_at_least(
+    model: str, pattern: re.Pattern[str], min_version: tuple[int, int]
+) -> bool:
+    """Reports whether `model` matches `pattern` with (major, minor) >= `min_version`."""
+    match = pattern.match(model)
     if not match:
         return False
     major, minor = match.groups()
-    return (int(major), int(minor or 0)) >= _MIN_SEEDLESS_GROK_VERSION
+    return (int(major), int(minor or 0)) >= min_version
 
 
 def _parse_think_tags(content: str) -> tuple[str, str | None]:
@@ -87,19 +93,10 @@ class OpenAI(LLMChat):
         }
 
     def _should_remove_seed(self) -> bool:
-        unsupported_prefixes = (
-            "google/",
-            "openai/gpt-5.4-pro",
-            "openai/gpt-5.6",
-            "openai/gpt-6-astra",
-            "openai/gpt-6-luna",
-            "openai/gpt-6-sol",
-            "openai/gpt-6.1-sol",
-            "openai/gpt-6.1-terra",
+        return self.model.startswith(_SEEDLESS_PREFIXES) or any(
+            _is_version_at_least(self.model, pattern, min_version)
+            for pattern, min_version in _SEEDLESS_VERSION_RULES
         )
-        if any(self.model.startswith(prefix) for prefix in unsupported_prefixes):
-            return True
-        return _is_seedless_grok(self.model)
 
     def invoke(
         self,
