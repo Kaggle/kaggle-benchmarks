@@ -24,8 +24,8 @@ dependencies = [
   "openai>=1.66",
   "pandas",
   "tqdm",
-  "python-dotenv>=1.0.1",
-  "protobuf>=5.29.3,<6.0",
+  "python-dotenv>=1.2.4",
+  "protobuf>=7.36.2,<8.0",
   "jupyter",
   "docker>=7.1.0",
   "panel>=1.6.3",
@@ -62,26 +62,26 @@ build-backend = "hatchling.build"
 test = [
     "pytest",
     "pytest-asyncio>=0.25.3",
-    "pytest-mock>=3.14.1",
+    "pytest-mock>=3.17.0",
     "pytest-xdist>=3.8.0",
     "respx>=0.22.0",
     "kaggle_benchmarks[kaggle-client]",
 ]
 kaggle = [
-  "kagglehub>=0.3.10",
+  "kagglehub>=1.0.3",
   "pip>=26.2.2",
   "nbdev>=2.4.2",
   "papermill>=2.6.0",
   # b/276358430: pin jupyter-lsp to 1.5.1 to match docker-python; newer versions freeze the server
-  "jupyter-lsp==1.5.1",
+  "jupyter-lsp==2.3.1",
   # b/333854354: pin jupyter-server to 2.12.5; later versions break LSP
-  "jupyter-server==2.12.5",
+  "jupyter-server==2.21.1",
   "python-lsp-server",
   "jupyterlab-lsp",
   "jedi",
   "notebook>=6.5.4",
-  "nbconvert>=6.5.1",
-  "traitlets==5.9.0",
+  "nbconvert>=7.17.2",
+  "traitlets==5.16.1",
   "jupyter-bokeh>=4.0.5",
 ]
 docs = [
@@ -105,7 +105,7 @@ dev = [
   "pandas-stubs>=2.2.3.241126",
   "docker-stubs>=0.1.0",
   "types-protobuf<6.0",
-  "pre-commit>=4.2.0",
+  "pre-commit>=4.7.0",
   "mypy-protobuf>=3.6.0",
 ]
 
