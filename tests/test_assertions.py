@@ -310,6 +310,22 @@ def test_assertion_raises_exception():
         assert_equal_with_exception(1, 2)
 
 
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit])
+def test_assert_raises_no_exceptions_propagates_control_flow(exception_type):
+    def interrupt():
+        raise exception_type()
+
+    with pytest.raises(exception_type):
+        assertions.assert_raises_no_exceptions(interrupt)
+
+
+def test_assert_raises_no_exceptions_records_ordinary_failure():
+    def fail():
+        raise ValueError("invalid input")
+
+    assert not assertions.assert_raises_no_exceptions(fail).passed
+
+
 def test_custom_expectation():
     # Test with a custom expectation on a failing assertion
     r_custom_fail = assertions.assert_equal(
