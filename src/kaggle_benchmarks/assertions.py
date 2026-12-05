@@ -401,7 +401,9 @@ def assert_raises_no_exceptions(
     **kwargs: Any,
 ) -> AssertionResult:
     """
-    Asserts that `callable_obj(*args, **kwargs)` does not raise any exception.
+    Asserts that `callable_obj(*args, **kwargs)` does not raise an Exception.
+
+    Control-flow exceptions such as KeyboardInterrupt and SystemExit propagate.
 
     Args:
         callable_obj: The callable to execute.
@@ -412,10 +414,10 @@ def assert_raises_no_exceptions(
     Returns:
         An AssertionResult indicating the outcome.
     """
-    raised_exception_instance: BaseException | None = None
+    raised_exception_instance: Exception | None = None
     try:
         callable_obj(*args, **kwargs)
-    except BaseException as e:
+    except Exception as e:
         raised_exception_instance = e
 
     passed = raised_exception_instance is None
