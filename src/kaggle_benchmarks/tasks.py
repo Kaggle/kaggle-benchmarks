@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import dataclasses
 import datetime  # For Run start_time and end_time
 import functools
@@ -98,8 +99,14 @@ class Task(Generic[T]):
                 # no file and never be linked to its parent.
                 run.cached = True
                 run.status = utils.Status.SUCCESS
-                if ctx.parent and ctx.parent.run:
-                    ctx.parent.run.subruns.append(run)
+                token = ctx.cancellation_token
+                with (
+                    token.hold_if_active()
+                    if token is not None
+                    else contextlib.nullcontext(True)
+                ) as active:
+                    if active and ctx.parent and ctx.parent.run:
+                        ctx.parent.run.subruns.append(run)
                 return run
             except Exception as e:
                 logger.warning(f"Reading cached run failed: {e}")
@@ -120,16 +127,29 @@ class Task(Generic[T]):
 
         run.end_time = datetime.datetime.now(datetime.timezone.utc)
 
-        if ctx.parent and ctx.parent.run and run not in ctx.parent.run.subruns:
-            ctx.parent.run.subruns.append(run)
+        token = ctx.cancellation_token
+        with (
+            token.hold_if_active()
+            if token is not None
+            else contextlib.nullcontext(True)
+        ) as active:
+            if not active:
+                logger.warning(
+                    f"Skipping persistence for run {run.id} because its "
+                    "evaluation was cancelled or timed out."
+                )
+                return
 
-        if self.store_run:
-            try:
-                client.store_run(run)
-            except Exception as store_exc:
-                # Persistence failure must not mask the original task
-                # outcome (success or failure).
-                logger.warning(f"Failed to store run {run.id}: {store_exc}")
+            if ctx.parent and ctx.parent.run and run not in ctx.parent.run.subruns:
+                ctx.parent.run.subruns.append(run)
+
+            if self.store_run:
+                try:
+                    client.store_run(run)
+                except Exception as store_exc:
+                    # Persistence failure must not mask the original task
+                    # outcome (success or failure).
+                    logger.warning(f"Failed to store run {run.id}: {store_exc}")
 
     def run(self, *args, _id=None, **kwargs) -> "runs.Run[T]":
         from kaggle_benchmarks import contexts, runs

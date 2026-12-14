@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import multiprocessing
 import tempfile
+import threading
 
 import pandas as pd
 import pytest
@@ -24,6 +27,7 @@ from kaggle_benchmarks import (
     kaggle,
     runs,
     task,
+    tasks,
     utils,
 )
 
@@ -566,3 +570,194 @@ def test_unreadable_cached_subrun_reruns_and_is_rewritten(client, duck, contents
 
     assert [r.cached for r in run.subruns] == [False]
     assert '"booleanResult": true' in child_file.read_text()
+
+
+def _track_finalize_calls(monkeypatch):
+    """Wrap Task._finalize_and_persist so tests can wait for straggler threads deterministically."""
+    orig = tasks.Task._finalize_and_persist
+    events_by_param: dict[object, list[threading.Event]] = {}
+    lock = threading.Lock()
+
+    def wrapped(self, run, ctx):
+        try:
+            return orig(self, run, ctx)
+        finally:
+            with lock:
+                for ev in events_by_param.get(run.param_id, []):
+                    ev.set()
+
+    monkeypatch.setattr(tasks.Task, "_finalize_and_persist", wrapped)
+
+    def event_for(param_id) -> threading.Event:
+        ev = threading.Event()
+        with lock:
+            events_by_param.setdefault(param_id, []).append(ev)
+        return ev
+
+    return event_for
+
+
+def test_timed_out_task_does_not_persist_late_completed_run(client, monkeypatch):
+    """A worker thread that finishes after joblib timeout must not write a run file or poison cache."""
+    event_for = _track_finalize_calls(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+    straggler_finalized = event_for(0)
+    calls = 0
+
+    @task(name="Slow Timeout Task")
+    def slow_task(x: int) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            assert release.wait(timeout=5.0)
+        return True
+
+    df = pd.DataFrame({"x": [1]})
+
+    with pytest.raises(multiprocessing.TimeoutError):
+        slow_task.evaluate(evaluation_data=df, n_jobs=2, timeout=0.1)
+
+    assert started.is_set()
+    release.set()
+    assert straggler_finalized.wait(timeout=5.0)
+
+    # No run artifact should exist from the timed-out attempt.
+    assert list(client.directory.glob("*.run.json")) == []
+
+    # A subsequent cached evaluation must actually re-run the task rather than hit a late file.
+    with client.enable_cache():
+        rerun = slow_task.evaluate(evaluation_data=df, n_jobs=2)
+
+    assert len(rerun) == 1
+    assert not rerun[0].cached
+    assert rerun[0].passed
+    assert calls == 2
+    assert len(list(client.directory.glob("*.run.json"))) == 1
+
+
+def test_timed_out_eval_keeps_completed_rows_and_drops_straggler(client, monkeypatch):
+    """Rows that finished before timeout stay persisted; only late stragglers are dropped."""
+    event_for = _track_finalize_calls(monkeypatch)
+    fast_done = event_for("fast")
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+    slow_finalized = event_for("slow")
+
+    @task(name="Mixed Speed Task")
+    def mixed_task(mode: str) -> bool:
+        if mode == "fast":
+            return True
+        assert fast_done.wait(timeout=5.0)
+        slow_started.set()
+        assert slow_release.wait(timeout=5.0)
+        return True
+
+    df = pd.DataFrame({"mode": ["fast", "slow"]}, index=["fast", "slow"])
+
+    with pytest.raises(multiprocessing.TimeoutError):
+        mixed_task.evaluate(evaluation_data=df, n_jobs=2, timeout=0.15)
+
+    assert slow_started.is_set()
+    slow_release.set()
+    assert slow_finalized.wait(timeout=5.0)
+
+    fast_file = client.directory / "Mixed_Speed_Task-run_param_id_fast.run.json"
+    slow_file = client.directory / "Mixed_Speed_Task-run_param_id_slow.run.json"
+    assert fast_file.is_file()
+    assert not slow_file.exists()
+
+
+def test_timed_out_straggler_does_not_overwrite_subsequent_retry(client, monkeypatch):
+    """A late straggler from attempt 1 must not clobber a newer persisted run file from attempt 2."""
+    event_for = _track_finalize_calls(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    @task(name="Retry Clobber Guard")
+    def retry_task(x: int) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            assert release.wait(timeout=5.0)
+            return True
+        return False
+
+    df = pd.DataFrame({"x": [1]})
+
+    with pytest.raises(multiprocessing.TimeoutError):
+        retry_task.evaluate(evaluation_data=df, n_jobs=2, timeout=0.1)
+
+    assert started.is_set()
+
+    # Attempt 2 runs while attempt 1's worker thread is still blocked.
+    attempt2 = retry_task.evaluate(evaluation_data=df, n_jobs=2)
+    assert len(attempt2) == 1
+    assert attempt2[0].result is False
+
+    run_file = client.directory / "Retry_Clobber_Guard-run_param_id_0.run.json"
+    assert json.loads(run_file.read_text())["results"][0]["booleanResult"] is False
+
+    # Now let attempt 1's straggler finish and try to persist booleanResult=true.
+    straggler_finalized = event_for(0)
+    release.set()
+    assert straggler_finalized.wait(timeout=5.0)
+
+    # Attempt 2's file must remain intact.
+    assert json.loads(run_file.read_text())["results"][0]["booleanResult"] is False
+
+
+def test_timed_out_straggler_nested_subtask_not_persisted(client, monkeypatch):
+    """Subtasks started by a straggler thread after timeout also skip persistence and subrun linkage."""
+    event_for = _track_finalize_calls(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+    outer_finalized = event_for(0)
+
+    @task(name="Late Nested Child")
+    def child_task() -> bool:
+        return True
+
+    @task(name="Late Nested Outer")
+    def outer_task(x: int) -> bool:
+        started.set()
+        assert release.wait(timeout=5.0)
+        child_task.run()
+        return True
+
+    @task(name="Parent Runner")
+    def parent_task() -> bool:
+        outer_task.evaluate(
+            evaluation_data=pd.DataFrame({"x": [1]}), n_jobs=2, timeout=0.1
+        )
+        return True
+
+    monkeypatch.setattr(config, "continue_with_exceptions", False)
+    with pytest.raises(multiprocessing.TimeoutError):
+        parent_task.run()
+
+    assert started.is_set()
+    release.set()
+    assert outer_finalized.wait(timeout=5.0)
+
+    assert list(client.directory.glob("Late_Nested_Outer*.run.json")) == []
+    assert list(client.directory.glob("Late_Nested_Child*.run.json")) == []
+
+
+def test_sequential_evaluate_does_not_leak_cancelled_context(client):
+    """n_jobs=1 runs in the main thread; finishing evaluate must not leave a cancelled token active."""
+
+    @task(name="Sequential Context Check")
+    def simple_task(x: int) -> bool:
+        return True
+
+    simple_task.evaluate(evaluation_data=pd.DataFrame({"x": [1]}), n_jobs=1)
+    followup = simple_task.run(x=2, _id="after_eval")
+
+    assert followup.passed
+    assert (
+        client.directory / "Sequential_Context_Check-run_param_id_after_eval.run.json"
+    ).is_file()

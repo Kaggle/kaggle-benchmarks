@@ -35,6 +35,7 @@ with context.enter(chat=chats.Chat()) as ctx:
 
 import contextlib
 import dataclasses
+import threading
 from contextvars import ContextVar
 from typing import Iterator, Self
 
@@ -42,11 +43,52 @@ from kaggle_benchmarks import chats, events, runs, utils
 from kaggle_benchmarks.tasks import NonRecoverableError
 
 
+class CancellationToken:
+    """Thread-safe cancellation marker shared across an evaluation attempt.
+
+    Worker threads hold the token lock(s) while finalizing and persisting a run,
+    and the evaluation thread acquires the lock when cancelling on exit/timeout.
+    This guarantees no abandoned straggler thread can persist late artifacts
+    after an evaluation gives up.
+    """
+
+    def __init__(self, parent: Self | None = None) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._parent = parent
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            if self._cancelled:
+                return True
+        return self._parent.cancelled if self._parent is not None else False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+
+    @contextlib.contextmanager
+    def hold_if_active(self) -> Iterator[bool]:
+        """Acquire locks root-to-leaf and yield whether this token chain is still active."""
+        chain: list[CancellationToken] = []
+        node: CancellationToken | None = self
+        while node is not None:
+            chain.append(node)
+            node = node._parent
+        chain.reverse()
+        with contextlib.ExitStack() as stack:
+            for token in chain:
+                stack.enter_context(token._lock)
+            yield not any(token._cancelled for token in chain)
+
+
 @dataclasses.dataclass(frozen=True)
 class Context:
     chat: chats.Chat = dataclasses.field(default_factory=chats.Chat)
     run: runs.Run | None = None
     parent: Self | None = None
+    cancellation_token: CancellationToken | None = None
 
 
 _global = Context(chat=chats.GoldfishChat())
@@ -112,3 +154,13 @@ def set_from_context(context: Context):
     This is used to propagate context to worker threads.
     """
     _current.set(context)
+
+
+@contextlib.contextmanager
+def use(context: Context) -> Iterator[Context]:
+    """Temporarily sets the current context, restoring the previous one on exit."""
+    token = _current.set(context)
+    try:
+        yield context
+    finally:
+        _current.reset(token)
