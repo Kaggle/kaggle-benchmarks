@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import itertools
 from typing import Any, Iterable, Iterator, TypeVar
 
@@ -74,31 +75,42 @@ def evaluate_function(
 
         else:
             main_context = contexts.get_current()
+            attempt_token = contexts.CancellationToken(
+                parent=main_context.cancellation_token
+            )
+            attempt_context = dataclasses.replace(
+                main_context, cancellation_token=attempt_token
+            )
 
             def run_on_row(id_and_row, context):
+                if context.cancellation_token and context.cancellation_token.cancelled:
+                    return None
                 id, row = id_and_row
                 call_params = {**params, **row.to_dict()}
-                contexts.set_from_context(context)
-                result = func(**call_params)
+                with contexts.use(context):
+                    result = func(**call_params)
                 return id, call_params, result
 
-            with Parallel(
-                n_jobs=n_jobs,
-                backend="threading",
-                timeout=timeout,
-            ) as parallel:
-                tasks = (
-                    delayed(run_on_row)(item, main_context)
-                    for item in evaluation_data.iterrows()
-                )
+            try:
+                with Parallel(
+                    n_jobs=n_jobs,
+                    backend="threading",
+                    timeout=timeout,
+                ) as parallel:
+                    tasks = (
+                        delayed(run_on_row)(item, attempt_context)
+                        for item in evaluation_data.iterrows()
+                    )
 
-                results_iterator = parallel(tasks)
+                    results_iterator = parallel(tasks)
+            finally:
+                attempt_token.cancel()
 
-                yield from tqdm(
-                    results_iterator,
-                    total=len(evaluation_data),
-                    desc="Running subtasks",
-                    colour="#888888",
-                    disable=config.disable_tqdm() or len(evaluation_data) == 1,
-                    leave=False,
-                )
+            yield from tqdm(
+                results_iterator,
+                total=len(evaluation_data),
+                desc="Running subtasks",
+                colour="#888888",
+                disable=config.disable_tqdm() or len(evaluation_data) == 1,
+                leave=False,
+            )
