@@ -130,14 +130,6 @@ class Run(Generic[T]):
         # result types regardless of the value, masking the failure.
         if self.status == utils.Status.FAILED:
             return False
-        # TODO: cached runs always report passed=True here because
-        # _handle_cached_run restores self.result but not assertion_results
-        # or subruns. This is fine for dataset eval (the primary use case),
-        # where correctness lives in the result value, not assertions.
-        # To fix for assertion-heavy tasks: restore assertions + subruns
-        # from disk on cache load, then remove this short-circuit.
-        if self.cached:
-            return True
         return (
             self.task.result_type.passed(self.result)
             and all(result.passed for result in self.assertion_results)
@@ -159,7 +151,7 @@ class Run(Generic[T]):
 
     def format_result(self):
         if self.cached:
-            return "✅ (cached)"
+            return "✅ (cached)" if self.passed else "❌ (cached)"
         if self.result is results.PENDING:
             return "..."
         elif self.result is results.FAILED:
@@ -232,7 +224,7 @@ class Runs(Generic[T], abc.MutableSequence):
 
         runs = []
         for run in self.runs:
-            if run.subruns:
+            if run.subruns and all(by in subrun.params for subrun in run.subruns):
                 runs.extend(run.subruns)
             else:
                 runs.append(run)
