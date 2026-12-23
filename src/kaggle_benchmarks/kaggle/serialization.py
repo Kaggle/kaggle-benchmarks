@@ -100,6 +100,8 @@ def remove_runs_files(runs: runs.Runs) -> None:
 
 
 def _get_source_code(func) -> str:
+    if hasattr(func, "_cached_source"):
+        return func._cached_source
     if isinstance(func, functools.partial):
         func = func.func
     try:

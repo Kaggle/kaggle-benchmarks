@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import tempfile
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -22,6 +24,7 @@ from kaggle_benchmarks import (
     assertions,
     config,
     kaggle,
+    results,
     runs,
     task,
     utils,
@@ -566,3 +569,289 @@ def test_unreadable_cached_subrun_reruns_and_is_rewritten(client, duck, contents
 
     assert [r.cached for r in run.subruns] == [False]
     assert '"booleanResult": true' in child_file.read_text()
+
+
+def test_cached_boolean_failure_reports_passed_false(client, duck):
+    call_count = 0
+
+    @task()
+    def failing_bool(llm) -> bool:
+        nonlocal call_count
+        call_count += 1
+        return False
+
+    run1 = failing_bool.run(duck, _id="bool_fail")
+    assert not run1.cached
+    assert run1.result is False
+    assert not run1.passed
+    assert call_count == 1
+
+    with client.enable_cache():
+        run2 = failing_bool.run(duck, _id="bool_fail")
+
+    assert run2.cached
+    assert run2.result is False
+    assert not run2.passed
+    assert run2.format_result() == "❌ (cached)"
+    assert call_count == 1
+
+
+def test_cached_pass_fail_restores_assertions_and_passed(client, duck):
+    call_count = 0
+
+    @task()
+    def assert_task(llm, ok: bool):
+        nonlocal call_count
+        call_count += 1
+        assertions.assert_true(ok, "value must be true")
+
+    fail_live = assert_task.run(duck, ok=False, _id="pf_fail")
+    pass_live = assert_task.run(duck, ok=True, _id="pf_pass")
+    assert not fail_live.passed
+    assert pass_live.passed
+    assert call_count == 2
+
+    with client.enable_cache():
+        fail_cached = assert_task.run(duck, ok=False, _id="pf_fail")
+        pass_cached = assert_task.run(duck, ok=True, _id="pf_pass")
+
+    assert call_count == 2
+    assert fail_cached.cached
+    assert fail_cached.result is results.FAILED
+    assert not fail_cached.passed
+    assert fail_cached.format_result() == "❌ (cached)"
+    assert len(fail_cached.assertion_results) == 1
+    assert not fail_cached.assertion_results[0].passed
+    assert fail_cached.assertion_results[0].expectation == "value must be true"
+
+    assert pass_cached.cached
+    assert pass_cached.passed
+    assert pass_cached.result is None
+    assert pass_cached.format_result() == "✅ (cached)"
+    assert len(pass_cached.assertion_results) == 1
+    assert pass_cached.assertion_results[0].passed
+
+
+def test_cached_score_task_with_failed_assertion_reports_passed_false(client, duck):
+    call_count = 0
+
+    @task()
+    def scored_with_assertion(llm) -> float:
+        nonlocal call_count
+        call_count += 1
+        assertions.assert_true(False, "format check failed")
+        return 0.75
+
+    run1 = scored_with_assertion.run(duck, _id="score_assert_fail")
+    assert run1.result == pytest.approx(0.75)
+    assert not run1.passed
+    assert call_count == 1
+
+    with client.enable_cache():
+        run2 = scored_with_assertion.run(duck, _id="score_assert_fail")
+
+    assert run2.cached
+    assert run2.result == pytest.approx(0.75)
+    assert not run2.passed
+    assert len(run2.assertion_results) == 1
+    assert not run2.assertion_results[0].passed
+    assert run2.assertion_results[0].expectation == "format check failed"
+    assert call_count == 1
+
+
+def test_cached_parent_restores_subruns_and_failed_subrun_verdict(
+    client, monkeypatch, duck
+):
+    call_count = 0
+
+    @task()
+    def failing_child(llm) -> bool:
+        nonlocal call_count
+        call_count += 1
+        assertions.assert_true(False, "child failed")
+        return False
+
+    @task()
+    def parent_task(llm) -> float:
+        failing_child.run(llm, _id="sub1")
+        return 1.0
+
+    run1 = parent_task.run(duck, _id="parent1")
+    assert not run1.passed
+    assert len(run1.subruns) == 1
+    assert not run1.subruns[0].passed
+    assert call_count == 1
+
+    # Load from a fresh KaggleClient whose registry does not contain failing_child.
+    fresh_client = kaggle.KaggleClient(directory=client.directory, use_cache=True)
+    monkeypatch.setattr("kaggle_benchmarks.client", fresh_client)
+
+    run2 = parent_task.run(duck, _id="parent1")
+    assert run2.cached
+    assert run2.result == pytest.approx(1.0)
+    assert len(run2.subruns) == 1
+    assert not run2.subruns[0].passed
+    assert len(run2.subruns[0].assertion_results) == 1
+    assert not run2.subruns[0].assertion_results[0].passed
+    assert not run2.passed
+    assert call_count == 1
+
+
+def test_cached_run_with_mismatched_boolean_and_failed_assertion_fails(client, duck):
+    @task()
+    def checked_task(llm) -> bool:
+        return True
+
+    run_file = client.directory / "Checked_Task-run_param_id_tampered_Duck.run.json"
+    run_file.write_text(
+        json.dumps(
+            {
+                "state": "BENCHMARK_TASK_RUN_STATE_COMPLETED",
+                "results": [{"type": "AGGREGATED", "booleanResult": True}],
+                "assertions": [
+                    {
+                        "expectation": "must pass",
+                        "status": "BENCHMARK_TASK_RUN_ASSERTION_STATUS_FAILED",
+                    }
+                ],
+            }
+        )
+    )
+
+    with client.enable_cache():
+        run = checked_task.run(duck, _id="tampered")
+
+    assert run.cached
+    assert not run.passed
+    assert len(run.assertion_results) == 1
+    assert not run.assertion_results[0].passed
+
+
+def test_custom_client_load_run_result_only_works_for_pass_fail(monkeypatch):
+    from kaggle_benchmarks import clients
+
+    class CustomCacheClient(clients.InMemoryClient):
+        def __init__(self, cached_values: dict[Any, bool]):
+            super().__init__()
+            self.cached_values = cached_values
+
+        def skips_cached_run(self, run: runs.Run) -> bool:
+            return run.param_id in self.cached_values
+
+        def load_run_result(self, run: runs.Run) -> Any:
+            return self.cached_values[run.param_id]
+
+    custom_client = CustomCacheClient({0: True, 1: False, 2: True})
+    monkeypatch.setattr("kaggle_benchmarks.client", custom_client)
+
+    @task()
+    def pf_task(x):
+        assertions.assert_true(x != 1, "x must not be 1")
+
+    pass_run = pf_task.run(x=0, _id=0)
+    fail_run = pf_task.run(x=1, _id=1)
+    assert pass_run.cached
+    assert pass_run.result is None
+    assert pass_run.passed
+    assert pass_run.format_result() == "✅ (cached)"
+
+    assert fail_run.cached
+    assert fail_run.result is results.FAILED
+    assert not fail_run.passed
+    assert fail_run.format_result() == "❌ (cached)"
+
+    bound = pf_task.bind_dataframe(pd.DataFrame({"x": [0, 1, 2]}))
+    assert bound.run().result == (2, 3)
+
+
+@pytest.mark.parametrize(
+    "subrun_state",
+    [
+        "BENCHMARK_TASK_RUN_STATE_RUNNING",
+        "BENCHMARK_TASK_RUN_STATE_QUEUED",
+        "BENCHMARK_TASK_RUN_STATE_ERRORED",
+    ],
+)
+def test_non_completed_cached_subrun_fails_closed(client, duck, subrun_state):
+    @task()
+    def outer_task(llm) -> bool:
+        return True
+
+    run_file = client.directory / "Outer_Task-run_param_id_incomplete_Duck.run.json"
+    run_file.write_text(
+        json.dumps(
+            {
+                "state": "BENCHMARK_TASK_RUN_STATE_COMPLETED",
+                "results": [{"type": "AGGREGATED", "booleanResult": True}],
+                "subruns": [
+                    {
+                        "pyRunId": "Child-Run #1",
+                        "taskVersion": {"name": "Child"},
+                        "state": subrun_state,
+                        "results": [{"type": "AGGREGATED", "booleanResult": True}],
+                    }
+                ],
+            }
+        )
+    )
+
+    with client.enable_cache():
+        run = outer_task.run(duck, _id="incomplete")
+
+    assert run.cached
+    assert len(run.subruns) == 1
+    assert run.subruns[0].status == utils.Status.FAILED
+    assert not run.subruns[0].passed
+    assert not run.passed
+
+
+def test_reserializing_cached_unregistered_subrun_does_not_leak_client_source(
+    client, monkeypatch, duck
+):
+    @task()
+    def leaf_task(llm) -> bool:
+        return True
+
+    @task()
+    def mid_task(llm) -> bool:
+        return leaf_task.run(llm, _id="leaf1").result
+
+    @task()
+    def top_task(llm) -> bool:
+        return mid_task.run(llm, _id="mid1").result
+
+    mid_task.run(duck, _id="mid1")
+
+    # Fresh client knows top_task/mid_task only after they are called; leaf_task is unregistered.
+    fresh_client = kaggle.KaggleClient(directory=client.directory, use_cache=True)
+    monkeypatch.setattr("kaggle_benchmarks.client", fresh_client)
+
+    top_run = top_task.run(duck, _id="top1")
+    assert not top_run.cached
+    assert top_run.subruns[0].cached
+    assert top_run.passed
+
+    saved = (client.directory / "Top_Task-run_param_id_top1_Duck.run.json").read_text()
+    assert "object.__setattr__" not in saved
+    assert "def leaf_task" in saved
+
+
+def test_runs_group_by_handles_cached_parent_with_restored_subruns(client, duck):
+    @task()
+    def inner_check(x: int) -> bool:
+        return x > 0
+
+    @task()
+    def outer_eval(llm) -> bool:
+        return inner_check.run(x=1, _id="inner1").result
+
+    outer_eval.run(duck, _id="outer1")
+
+    with client.enable_cache():
+        cached_run = outer_eval.run(duck, _id="outer1")
+
+    assert cached_run.cached
+    assert len(cached_run.subruns) == 1
+    # Should not raise KeyError: 'llm' even though restored subruns have empty params.
+    panel_obj = runs.Runs([cached_run]).group_by(by="llm")
+    assert panel_obj is not None

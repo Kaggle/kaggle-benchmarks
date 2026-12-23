@@ -92,7 +92,7 @@ class Task(Generic[T]):
                 logger.info(
                     f"Skipping run {run.id} for task {self.name} as its output file already exists."
                 )
-                run.result = client.load_run_result(run)
+                client.load_cached_run(run)
                 # Only after the load succeeds: a run left marked cached is
                 # skipped by _finalize_and_persist, so its re-run would write
                 # no file and never be linked to its parent.
@@ -428,13 +428,9 @@ class Task(Generic[T]):
 
             # PassFail results are None on success, so summing them always
             # gives 0; count per-row verdicts, which also include assertions.
-            # Run.passed is always True for cached runs, but their loaded
-            # result is the stored boolean verdict, so use that instead.
             # Boolean.passed returns the raw result (e.g. None), hence bool().
             if self.result_type in (results.PassFail, results.Boolean):
-                passes = sum(
-                    bool(run.result if run.cached else run.passed) for run in evaluated
-                )
+                passes = sum(bool(run.passed) for run in evaluated)
             else:
                 passes = int(evaluated.as_dataframe().result.sum())
             return passes, len(evaluated)

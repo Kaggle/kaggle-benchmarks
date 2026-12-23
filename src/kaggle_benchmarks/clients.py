@@ -15,7 +15,14 @@
 import contextlib
 from typing import Any, Self
 
-from kaggle_benchmarks import runs, tasks
+from kaggle_benchmarks import results, runs, tasks
+
+
+def normalize_loaded_result(raw_result: Any, result_type: type[results.Result]) -> Any:
+    """Maps serialized booleanResult back onto PassFail's None/FAILED domain."""
+    if result_type is results.PassFail and isinstance(raw_result, bool):
+        return None if raw_result else results.FAILED
+    return raw_result
 
 
 class Client:
@@ -37,6 +44,12 @@ class Client:
 
     def load_run_result(self, run: runs.Run) -> Any:
         """Loads the result of a cached run."""
+
+    def load_cached_run(self, run: runs.Run) -> None:
+        """Populates a run from its cached output file (result, assertions, subruns)."""
+        run.result = normalize_loaded_result(
+            self.load_run_result(run), run.task.result_type
+        )
 
     @classmethod
     def can_initialize(cls) -> bool:

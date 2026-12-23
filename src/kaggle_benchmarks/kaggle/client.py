@@ -20,9 +20,116 @@ from typing import Any
 
 from google.protobuf import json_format
 
-from kaggle_benchmarks import clients, runs, tasks
+from kaggle_benchmarks import assertions, clients, results, runs, tasks, utils
 from kaggle_benchmarks._config import ExecutionMode, config
 from kaggle_benchmarks.kaggle import atif, serialization
+
+_PROTO_STATE_TO_STATUS = {
+    "BENCHMARK_TASK_RUN_STATE_QUEUED": utils.Status.PENDING,
+    "BENCHMARK_TASK_RUN_STATE_RUNNING": utils.Status.RUNNING,
+    "BENCHMARK_TASK_RUN_STATE_COMPLETED": utils.Status.SUCCESS,
+    "BENCHMARK_TASK_RUN_STATE_ERRORED": utils.Status.FAILED,
+}
+
+
+def _extract_result(run_data: dict[str, Any], filepath: Path) -> Any:
+    """Extracts the single scalar/tuple/dict result from serialized run JSON."""
+    result_data = run_data["results"][0]
+
+    match result_data:
+        case {"booleanResult": value}:
+            return value
+
+        # proto3 JSON drops default-valued fields, so a numeric result
+        # of 0.0 round-trips to `{}`, and (0.0, ci) to `{"confidenceInterval": ci}`.
+        # Extract by key with defaults instead of matching by shape.
+        # Known limitation: a tuple `(v, 0.0)` collapses to scalar `v`
+        # because zero CI is indistinguishable from "no CI" on disk.
+        case {"numericResult": nr}:
+            value = nr.get("value", 0.0)
+            if "confidenceInterval" in nr:
+                return (value, nr["confidenceInterval"])
+            return value
+
+        case {"dictResult": value}:
+            return value
+
+        case _:
+            raise ValueError(
+                f"Could not determine result from cached run file: {filepath}. "
+                "No known result key found in 'results' field."
+            )
+
+
+def _deserialize_assertions(
+    run_data: dict[str, Any],
+) -> list[assertions.AssertionResult]:
+    """Restores AssertionResult objects from a serialized BenchmarkTaskRun dict."""
+    restored: list[assertions.AssertionResult] = []
+    for item in run_data.get("assertions") or []:
+        details: dict[str, Any] = {}
+        if item.get("lineNumber") is not None:
+            details["line_number"] = item["lineNumber"]
+        if item.get("definition") is not None:
+            details["source_code"] = item["definition"]
+        restored.append(
+            assertions.AssertionResult(
+                passed=(
+                    item.get("status") == "BENCHMARK_TASK_RUN_ASSERTION_STATUS_PASSED"
+                ),
+                expectation=item.get("expectation") or "",
+                details=details or None,
+            )
+        )
+    return restored
+
+
+def _infer_subrun_result_type(run_data: dict[str, Any]) -> type[results.Result]:
+    """Infers a fallback Result type when a subrun's Task is not in the registry."""
+    raw_results = run_data.get("results") or []
+    if not raw_results:
+        return results.PassFail
+    match raw_results[0]:
+        case {"booleanResult": _}:
+            return results.Boolean
+        case {"numericResult": nr}:
+            return results.MetricWithCI if "confidenceInterval" in nr else results.Score
+        case {"dictResult": _}:
+            return results.Dictionary
+        case _:
+            return results.PassFail
+
+
+class _CachedSubrunCallable:
+    """Placeholder callable for unregistered cached subruns."""
+
+    def __init__(self, source: str = ""):
+        self._cached_source = source
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+
+def _make_cached_subrun_task(
+    name: str,
+    result_type: type[results.Result],
+    task_version: dict[str, Any] | None = None,
+) -> tasks.Task[Any]:
+    """Creates a minimal frozen Task placeholder without __post_init__ side effects."""
+    tv = task_version or {}
+    placeholder: tasks.Task[Any] = object.__new__(tasks.Task)
+    object.__setattr__(
+        placeholder,
+        "func",
+        _CachedSubrunCallable(tv.get("definition") or ""),
+    )
+    object.__setattr__(placeholder, "name", name)
+    object.__setattr__(placeholder, "description", tv.get("description") or "")
+    object.__setattr__(placeholder, "result_type", result_type)
+    object.__setattr__(placeholder, "version", tv.get("versionNumber") or 1)
+    object.__setattr__(placeholder, "store_task", False)
+    object.__setattr__(placeholder, "store_run", False)
+    return placeholder
 
 
 def save_proto(message: Any, path: Path):
@@ -149,33 +256,77 @@ class KaggleClient(clients.Client):
         filepath = self._get_run_filepath(run)
         with open(filepath, "r") as f:
             run_data = json.load(f)
+        return _extract_result(run_data, filepath)
 
-        # Assume a single value.
-        result_data = run_data["results"][0]
+    def _restore_subrun(
+        self, subrun_data: dict[str, Any], filepath: Path
+    ) -> runs.Run[Any]:
+        """Recursively reconstructs a cached subrun from serialized JSON."""
+        task_version = subrun_data.get("taskVersion") or {}
+        task_name = task_version.get("name") or ""
+        subrun_task = self.registry.get(task_name) or _make_cached_subrun_task(
+            task_name, _infer_subrun_result_type(subrun_data), task_version
+        )
 
-        match result_data:
-            case {"booleanResult": value}:
-                return value
+        py_run_id = subrun_data.get("pyRunId") or ""
+        if task_name and py_run_id.startswith(f"{task_name}-"):
+            subrun_id = py_run_id[len(task_name) + 1 :]
+        else:
+            subrun_id = py_run_id or "cached"
 
-            # proto3 JSON drops default-valued fields, so a numeric result
-            # of 0.0 round-trips to `{}`, and (0.0, ci) to `{"confidenceInterval": ci}`.
-            # Extract by key with defaults instead of matching by shape.
-            # Known limitation: a tuple `(v, 0.0)` collapses to scalar `v`
-            # because zero CI is indistinguishable from "no CI" on disk.
-            case {"numericResult": nr}:
-                value = nr.get("value", 0.0)
-                if "confidenceInterval" in nr:
-                    return (value, nr["confidenceInterval"])
-                return value
+        status = _PROTO_STATE_TO_STATUS.get(
+            subrun_data.get("state", ""), utils.Status.FAILED
+        )
+        if status != utils.Status.SUCCESS:
+            status = utils.Status.FAILED
+            subrun_result: Any = results.FAILED
+        elif subrun_data.get("results"):
+            subrun_result = clients.normalize_loaded_result(
+                _extract_result(subrun_data, filepath), subrun_task.result_type
+            )
+        else:
+            status = utils.Status.FAILED
+            subrun_result = results.FAILED
 
-            case {"dictResult": value}:
-                return value
+        restored_assertions = _deserialize_assertions(subrun_data)
+        restored_subruns = runs.Runs(
+            [
+                self._restore_subrun(child, filepath)
+                for child in (subrun_data.get("subruns") or [])
+            ]
+        )
+        return runs.Run(
+            task=subrun_task,
+            result=subrun_result,
+            status=status,
+            id=subrun_id,
+            subruns=restored_subruns,
+            assertion_results=restored_assertions,
+            cached=True,
+            error_message=subrun_data.get("errorMessage"),
+        )
 
-            case _:
-                raise ValueError(
-                    f"Could not determine result from cached run file: {filepath}. "
-                    "No known result key found in 'results' field."
-                )
+    def load_cached_run(self, run: runs.Run) -> None:
+        """Loads result, assertions, and subruns from a cached run file."""
+        filepath = self._get_run_filepath(run)
+        with open(filepath, "r") as f:
+            run_data = json.load(f)
+
+        raw_result = _extract_result(run_data, filepath)
+        restored_result = clients.normalize_loaded_result(
+            raw_result, run.task.result_type
+        )
+        restored_assertions = _deserialize_assertions(run_data)
+        restored_subruns = runs.Runs(
+            [
+                self._restore_subrun(child, filepath)
+                for child in (run_data.get("subruns") or [])
+            ]
+        )
+
+        run.result = restored_result
+        run.assertion_results = restored_assertions
+        run.subruns = restored_subruns
 
     @classmethod
     def can_initialize(cls) -> bool:
