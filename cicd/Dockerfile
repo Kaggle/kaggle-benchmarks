@@ -8,9 +8,9 @@ WORKDIR /benchmarks
 COPY . /benchmarks
 
 # Pull kaggle_secrets from docker-python image
-ADD https://raw.githubusercontent.com/Kaggle/docker-python/main/patches/kaggle_secrets.py \
+ADD https://raw.githubusercontent.com/Kaggle/docker-python/4ebc24efd6890a2c24d63a644c01a18187e15ad7/patches/kaggle_secrets.py \
     /benchmarks/src/kaggle_secrets.py
-ADD https://raw.githubusercontent.com/Kaggle/docker-python/main/patches/kaggle_web_client.py \
+ADD https://raw.githubusercontent.com/Kaggle/docker-python/4ebc24efd6890a2c24d63a644c01a18187e15ad7/patches/kaggle_web_client.py \
     /benchmarks/src/kaggle_web_client.py
 
 # Manually move the kaggle logic to the expected system path.
